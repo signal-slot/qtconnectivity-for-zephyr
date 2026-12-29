@@ -194,6 +194,18 @@ public:
 
     virtual bool isValid() const = 0;
 };
+#elif defined(Q_OS_ZEPHYR)
+class QBluetoothLocalDevicePrivate : public QObject
+{
+public:
+    QBluetoothLocalDevicePrivate(QBluetoothLocalDevice *q,
+                                 const QBluetoothAddress &address = QBluetoothAddress());
+
+    bool isValid() const;
+
+    QBluetoothLocalDevice *q_ptr;
+    QBluetoothAddress requestedAddress;
+};
 #elif !defined(QT_OSX_BLUETOOTH) // dummy backend
 class QBluetoothLocalDevicePrivate : public QObject
 {
