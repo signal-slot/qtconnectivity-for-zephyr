@@ -66,6 +66,10 @@ QT_DECL_METATYPE_EXTERN(ServiceData, Q_BLUETOOTH_EXPORT)
 #include <QtBluetooth/private/qohosbluetoothdevicediscovery_p.h>
 #endif
 
+#ifdef Q_OS_ZEPHYR
+#include <QtCore/QTimer>
+#endif
+
 QT_BEGIN_NAMESPACE
 
 #ifdef QT_WINRT_BLUETOOTH
@@ -223,6 +227,18 @@ private:
     bool m_discoveryRequested = false;
     bool m_pendingStart = false;
     bool m_pendingCancel = false;
+#endif
+
+#ifdef Q_OS_ZEPHYR
+public:
+    // A scan report, with the advertising data as Zephyr gave it; called
+    // from the scan callback's event (qbluetoothdevicediscoveryagent_zephyr.cpp).
+    void scanReport(const QBluetoothAddress &address, qint16 rssi, const QByteArray &data);
+
+private:
+    void finishScan();
+    bool active = false;
+    QTimer *scanTimer = nullptr;
 #endif
 
     int lowEnergySearchTimeout = 40000;

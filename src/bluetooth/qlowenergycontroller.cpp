@@ -24,6 +24,8 @@
 #include "qlowenergycontroller_winrt_p.h"
 #elif defined(Q_OS_DARWIN)
 #include "qlowenergycontroller_darwin_p.h"
+#elif defined(Q_OS_ZEPHYR)
+#include "qlowenergycontroller_zephyr_p.h"
 #else
 #include "qlowenergycontroller_dummy_p.h"
 #endif
@@ -353,6 +355,10 @@ static QLowEnergyControllerPrivate *privateController(
     Q_UNUSED(role);
     Q_UNUSED(localDevice);
     return new QLowEnergyControllerPrivateDarwin();
+#elif defined(Q_OS_ZEPHYR)
+    Q_UNUSED(role);
+    Q_UNUSED(localDevice);
+    return new QLowEnergyControllerPrivateZephyr();
 #else
     Q_UNUSED(role);
     Q_UNUSED(localDevice);
