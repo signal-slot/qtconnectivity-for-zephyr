@@ -37,12 +37,19 @@ qt_internal_add_module(Bluetooth
         qtbluetoothglobal.h qtbluetoothglobal_p.h
     LIBRARIES
         Qt::CorePrivate
-        Qt::NetworkPrivate
     PUBLIC_LIBRARIES
         Qt::Core
-        Qt::Network
     PRIVATE_MODULE_INTERFACE
         Qt::CorePrivate
+)
+
+# Not on Zephyr without Qt Network (configure.cmake, the feature bluetooth).
+qt_internal_extend_target(Bluetooth CONDITION TARGET Qt::Network
+    LIBRARIES
+        Qt::NetworkPrivate
+    PUBLIC_LIBRARIES
+        Qt::Network
+    PRIVATE_MODULE_INTERFACE
         Qt::NetworkPrivate
 )
 
