@@ -14,6 +14,7 @@
 #include <zephyr/sys/atomic.h>
 
 #include <cerrno>
+#include <cstring>
 
 QT_BEGIN_NAMESPACE
 
@@ -144,6 +145,24 @@ QBluetoothUuid fromZephyr(const struct bt_uuid *uuid)
         return QBluetoothUuid(QUuid::fromBytes(BT_UUID_128(uuid)->val, QSysInfo::LittleEndian));
     }
     return QBluetoothUuid();
+}
+
+ZephyrUuid toZephyr(const QBluetoothUuid &uuid)
+{
+    ZephyrUuid result{};
+    bool ok = false;
+    if (const quint16 u16 = uuid.toUInt16(&ok); ok) {
+        result.u16.uuid.type = BT_UUID_TYPE_16;
+        result.u16.val = u16;
+    } else if (const quint32 u32 = uuid.toUInt32(&ok); ok) {
+        result.u32.uuid.type = BT_UUID_TYPE_32;
+        result.u32.val = u32;
+    } else {
+        result.u128.uuid.type = BT_UUID_TYPE_128;
+        const QUuid::Id128Bytes bytes = uuid.toBytes(QSysInfo::LittleEndian);
+        memcpy(result.u128.val, bytes.data, sizeof(result.u128.val));
+    }
+    return result;
 }
 
 void rememberAddressType(const bt_addr_le_t &address)
