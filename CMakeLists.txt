@@ -11,12 +11,15 @@ project(QtConnectivity
     LANGUAGES CXX C
 )
 
-find_package(Qt6 ${PROJECT_VERSION} CONFIG REQUIRED COMPONENTS BuildInternals Core Network)
+# Qt Network is optional on Zephyr: its backend (Bluetooth LE only) does
+# not use it, and a firmware would link it with Zephyr's network stack for
+# nothing. Elsewhere it is required, as before.
+find_package(Qt6 ${PROJECT_VERSION} CONFIG REQUIRED COMPONENTS BuildInternals Core)
 find_package(Qt6 ${PROJECT_VERSION} QUIET CONFIG OPTIONAL_COMPONENTS
-    DBus Gui Widgets Quick QuickControls2)
+    Network DBus Gui Widgets Quick QuickControls2)
 qt_internal_project_setup()
 
-if(NOT TARGET Qt::Network)
+if(NOT TARGET Qt::Network AND NOT ZEPHYR)
     message(NOTICE "Skipping the build as the condition \"TARGET Qt::Network\" is not met.")
     return()
 endif()
