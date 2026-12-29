@@ -20,7 +20,9 @@
 qt_feature("bluetooth" PUBLIC
     LABEL "Qt Bluetooth"
     PURPOSE "The Bluetooth API provides connectivity between Bluetooth enabled devices."
-    CONDITION TARGET Qt::Network
+    # Zephyr's backend (LE only) does not use Qt Network, which a firmware
+    # would then link with Zephyr's network stack for nothing.
+    CONDITION TARGET Qt::Network OR ZEPHYR
 )
 qt_feature("nfc" PUBLIC
     LABEL "Qt NFC"
