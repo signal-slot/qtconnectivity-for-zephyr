@@ -8,16 +8,28 @@
 #include "qlowenergyserviceprivate_p.h"
 #include "zephyr/qzephyrbluetooth_p.h"
 
+#include <QtBluetooth/qlowenergyadvertisingdata.h>
+#include <QtBluetooth/qlowenergyadvertisingparameters.h>
+#include <QtBluetooth/qlowenergycharacteristicdata.h>
 #include <QtBluetooth/qlowenergyconnectionparameters.h>
+#include <QtBluetooth/qlowenergydescriptordata.h>
+#include <QtBluetooth/qlowenergyservicedata.h>
 #include <QtCore/qendian.h>
 #include <QtCore/qhash.h>
+#include <QtCore/qsysinfo.h>
+#include <QtCore/quuid.h>
 
 #include <cerrno>
+#include <deque>
+#include <vector>
 
+#include <zephyr/bluetooth/att.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
 #include <zephyr/bluetooth/gatt.h>
 #include <zephyr/bluetooth/hci_types.h>
+#include <zephyr/bluetooth/uuid.h>
+#include <zephyr/kernel.h>
 
 QT_BEGIN_NAMESPACE
 
@@ -37,6 +49,7 @@ struct Params
 };
 
 struct Sub;
+struct LocalService;
 
 // What Zephyr may still use after the controller is gone: the connection and
 // the parameters of its requests and subscriptions. A controller deleted
@@ -47,6 +60,11 @@ struct Gatt
     struct bt_conn *conn = nullptr;
     QHash<uint16_t, Sub *> subscriptions; // by value handle
     Params<bt_gatt_exchange_params, Gatt> exchange{};
+    // Peripheral role: the local services registered with Zephyr, and the
+    // advertising data while it advertises.
+    QList<LocalService *> zephyrServices;
+    bool advertising = false;
+    quint64 peripheralId = 0; // see peripheralIds
 };
 
 // What a discovery found: a service (handle, endHandle, uuid), a
@@ -102,6 +120,11 @@ namespace {
 // controllers whose connection has not ended yet. Qt's thread only.
 QList<QLowEnergyControllerPrivateZephyr *> controllers;
 QList<Gatt *> leftBehind;
+// The controllers by an id that is never used again, for the events of
+// their local services: Zephyr's callbacks post them for a controller that
+// may be gone when they arrive. Qt's thread only.
+QHash<quint64, QLowEnergyControllerPrivateZephyr *> peripheralIds;
+quint64 lastPeripheralId = 0;
 
 void deleteGatt(Gatt *gatt)
 {
@@ -266,6 +289,19 @@ void connectedCallback(struct bt_conn *conn, uint8_t err)
             }
         } else if (owner) {
             owner->connected(conn, err);
+        } else if (!err) {
+            // A central connected to us: the controller that advertises
+            // (Zephyr advertises one set; the controller stopped). Other
+            // connections are not Qt's.
+            struct bt_conn_info info;
+            if (bt_conn_get_info(conn, &info) == 0 && info.role == BT_CONN_ROLE_PERIPHERAL) {
+                for (QLowEnergyControllerPrivateZephyr *c : std::as_const(controllers)) {
+                    if (c->isAdvertising()) {
+                        c->peripheralConnected(conn);
+                        break;
+                    }
+                }
+            }
         }
         bt_conn_unref(conn);
     });
@@ -313,11 +349,17 @@ QLowEnergyControllerPrivateZephyr::QLowEnergyControllerPrivateZephyr()
     gatt->exchange.op = gatt;
     gatt->exchange.params.func = exchangeCallback;
     controllers.append(this);
+    gatt->peripheralId = ++lastPeripheralId;
+    peripheralIds.insert(gatt->peripheralId, this);
 }
 
 QLowEnergyControllerPrivateZephyr::~QLowEnergyControllerPrivateZephyr()
 {
     controllers.removeOne(this);
+    peripheralIds.remove(gatt->peripheralId);
+    if (gatt->advertising)
+        bt_le_adv_stop();
+    removeLocalServices();
     gatt->owner = nullptr;
     if (gatt->conn) {
         // Zephyr still has the connection and the parameters of its
@@ -439,7 +481,12 @@ void QLowEnergyControllerPrivateZephyr::endConnection()
         bt_conn_unref(gatt->conn);
         gatt->conn = nullptr;
     }
+    // In the peripheral role the local services go too, as on the other
+    // platforms: the application adds them again before it advertises.
+    removeLocalServices();
     invalidateServices();
+    if (role == QLowEnergyController::PeripheralRole)
+        remoteDevice.clear();
     setState(QLowEnergyController::UnconnectedState);
     if (oldState != QLowEnergyController::UnconnectedState
             && oldState != QLowEnergyController::ConnectingState) {
@@ -695,6 +742,11 @@ void QLowEnergyControllerPrivateZephyr::writeCharacteristic(
         const QByteArray &newValue, QLowEnergyService::WriteMode mode)
 {
     const QLowEnergyServicePrivate::CharData data = service->characteristicList.value(charHandle);
+    if (role == QLowEnergyController::PeripheralRole) {
+        Q_UNUSED(mode);
+        writeLocalCharacteristic(service, charHandle, newValue);
+        return;
+    }
     const bool readable = data.properties & QLowEnergyCharacteristic::Read;
     switch (mode) {
     case QLowEnergyService::WriteWithResponse:
@@ -733,6 +785,13 @@ void QLowEnergyControllerPrivateZephyr::writeDescriptor(
         const QSharedPointer<QLowEnergyServicePrivate> service, const QLowEnergyHandle charHandle,
         const QLowEnergyHandle descriptorHandle, const QByteArray &newValue)
 {
+    if (role == QLowEnergyController::PeripheralRole) {
+        // Its new value, which a central reads; no signal, as on the other
+        // platforms.
+        service->characteristicList[charHandle].descriptorList[descriptorHandle].value = newValue;
+        writeLocal(descriptorHandle, newValue, false);
+        return;
+    }
     const QLowEnergyServicePrivate::CharData data = service->characteristicList.value(charHandle);
     const QBluetoothUuid uuid = data.descriptorList.value(descriptorHandle).uuid;
     const uint16_t config = newValue.size() >= 2
@@ -859,21 +918,525 @@ void QLowEnergyControllerPrivateZephyr::requestConnectionUpdate(
         qCWarning(QT_BT_ZEPHYR) << "bt_conn_le_param_update() failed:" << err;
 }
 
-void QLowEnergyControllerPrivateZephyr::startAdvertising(const QLowEnergyAdvertisingParameters &,
-                                                         const QLowEnergyAdvertisingData &,
-                                                         const QLowEnergyAdvertisingData &)
+// Peripheral role.
+
+namespace QtZephyrBluetooth {
+
+// A characteristic value or a descriptor that Qt serves: the user data of
+// its Zephyr attribute. Zephyr reads and writes it in its Bluetooth thread,
+// Qt in its own: the value is under localLock.
+struct LocalAttr
 {
-    qCWarning(QT_BT_ZEPHYR) << "The peripheral role is not supported yet";
-    setError(QLowEnergyController::AdvertisingError);
+    quint64 owner; // peripheralId of its controller
+    QLowEnergyHandle handle; // Qt's
+    int minLength;
+    int maxLength;
+    QByteArray value;
+};
+
+// A service in Zephyr's GATT server, and what its attributes point to.
+// std::deque: its elements do not move when it grows.
+struct LocalService
+{
+    struct bt_gatt_service service{};
+    std::vector<struct bt_gatt_attr> attrs;
+    std::deque<ZephyrUuid> uuids;
+    std::deque<struct bt_gatt_chrc> characteristics;
+    std::deque<LocalAttr> values;
+    std::deque<struct bt_gatt_ccc_managed_user_data> configurations;
+    QHash<QLowEnergyHandle, const struct bt_gatt_attr *> attrOfHandle; // Qt's handle
+    bool registered = false;
+};
+
+} // namespace QtZephyrBluetooth
+
+namespace {
+
+// Zephyr's Bluetooth threads are cooperative: on the one CPU that Zephyr's
+// Bluetooth host runs on, Qt's thread does not run while they are in a
+// callback below, except where a callback waits for localLock. Qt's thread
+// unregisters a service before it deletes it and does not hold the lock
+// across that, so a callback never sees its attribute deleted.
+K_MUTEX_DEFINE(localLock);
+
+void postWritten(quint64 owner, QLowEnergyHandle handle, const QByteArray &value)
+{
+    postToQt([owner, handle, value] {
+        if (QLowEnergyControllerPrivateZephyr *c = peripheralIds.value(owner))
+            c->remoteWritten(handle, value);
+    });
+}
+
+// The GATT declarations. Zephyr's BT_UUID_GATT_* are compound literals,
+// which C++ does not keep beyond the expression.
+const struct bt_uuid_16 primaryUuid = BT_UUID_INIT_16(BT_UUID_GATT_PRIMARY_VAL);
+const struct bt_uuid_16 secondaryUuid = BT_UUID_INIT_16(BT_UUID_GATT_SECONDARY_VAL);
+const struct bt_uuid_16 includeUuid = BT_UUID_INIT_16(BT_UUID_GATT_INCLUDE_VAL);
+const struct bt_uuid_16 characteristicUuid = BT_UUID_INIT_16(BT_UUID_GATT_CHRC_VAL);
+const struct bt_uuid_16 configurationUuid = BT_UUID_INIT_16(BT_UUID_GATT_CCC_VAL);
+
+// The client characteristic configurations (their user data) of the local
+// services, with what Qt knows them by. Under localLock.
+QHash<const void *, LocalAttr *> &configurationOwners()
+{
+    static QHash<const void *, LocalAttr *> owners;
+    return owners;
+}
+
+ssize_t readLocalAttr(struct bt_conn *conn, const struct bt_gatt_attr *attr, void *buf,
+                  uint16_t len, uint16_t offset)
+{
+    const auto *local = static_cast<const LocalAttr *>(attr->user_data);
+    k_mutex_lock(&localLock, K_FOREVER);
+    const QByteArray value = local->value;
+    k_mutex_unlock(&localLock);
+    return bt_gatt_attr_read(conn, attr, buf, len, offset, value.constData(),
+                             uint16_t(value.size()));
+}
+
+// A write of the remote central, as the other platforms take it: at an
+// offset into the old value; a value of fixed length keeps the rest.
+ssize_t writeLocalAttr(struct bt_conn *, const struct bt_gatt_attr *attr, const void *buf,
+                       uint16_t len, uint16_t offset, uint8_t flags)
+{
+    auto *local = static_cast<LocalAttr *>(attr->user_data);
+    // A part of a long write: Zephyr writes the whole value when the
+    // central executes it.
+    if (flags & BT_GATT_WRITE_FLAG_PREPARE)
+        return offset > local->maxLength ? BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET) : 0;
+    k_mutex_lock(&localLock, K_FOREVER);
+    const QByteArray old = local->value;
+    if (offset > old.size()) {
+        k_mutex_unlock(&localLock);
+        return BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET);
+    }
+    QByteArray value = old.left(offset) + QByteArray(static_cast<const char *>(buf), len);
+    if (local->minLength == local->maxLength && value.size() < local->minLength)
+        value += old.mid(value.size(), local->maxLength - value.size());
+    if (value.size() < local->minLength || value.size() > local->maxLength) {
+        k_mutex_unlock(&localLock);
+        return BT_GATT_ERR(BT_ATT_ERR_INVALID_ATTRIBUTE_LEN);
+    }
+    local->value = value;
+    k_mutex_unlock(&localLock);
+    postWritten(local->owner, local->handle, value);
+    return len;
+}
+
+// A write of a client characteristic configuration, which Zephyr keeps per
+// connection; Qt reports it as a descriptor write.
+ssize_t configurationWritten(struct bt_conn *, const struct bt_gatt_attr *attr, uint16_t config)
+{
+    k_mutex_lock(&localLock, K_FOREVER);
+    const LocalAttr *local = configurationOwners().value(attr->user_data);
+    k_mutex_unlock(&localLock);
+    if (local) {
+        QByteArray value(2, Qt::Uninitialized);
+        qToLittleEndian<quint16>(config, value.data());
+        postWritten(local->owner, local->handle, value);
+    }
+    return sizeof(config);
+}
+
+uint16_t readPermissions(QLowEnergyCharacteristic::PropertyTypes properties,
+                         QBluetooth::AttAccessConstraints constraints)
+{
+    if (!(properties & QLowEnergyCharacteristic::Read))
+        return 0;
+    if (constraints & (QBluetooth::AttAccessConstraint::AttAuthenticationRequired
+                       | QBluetooth::AttAccessConstraint::AttAuthorizationRequired))
+        return BT_GATT_PERM_READ_AUTHEN;
+    if (constraints & QBluetooth::AttAccessConstraint::AttEncryptionRequired)
+        return BT_GATT_PERM_READ_ENCRYPT;
+    return BT_GATT_PERM_READ;
+}
+
+uint16_t writePermissions(QLowEnergyCharacteristic::PropertyTypes properties,
+                          QBluetooth::AttAccessConstraints constraints)
+{
+    if (!(properties & (QLowEnergyCharacteristic::Write
+                        | QLowEnergyCharacteristic::WriteNoResponse)))
+        return 0;
+    // Long writes, when Zephyr has a queue for them (CONFIG_BT_ATT_PREPARE_COUNT).
+    uint16_t permissions = BT_GATT_PERM_PREPARE_WRITE;
+    if (constraints & (QBluetooth::AttAccessConstraint::AttAuthenticationRequired
+                       | QBluetooth::AttAccessConstraint::AttAuthorizationRequired))
+        permissions |= BT_GATT_PERM_WRITE_AUTHEN;
+    else if (constraints & QBluetooth::AttAccessConstraint::AttEncryptionRequired)
+        permissions |= BT_GATT_PERM_WRITE_ENCRYPT;
+    else
+        permissions |= BT_GATT_PERM_WRITE;
+    return permissions;
+}
+
+void indicationDestroyed(struct bt_gatt_indicate_params *params)
+{
+    delete params;
+}
+
+} // namespace
+
+// Qt has given the service its handles (addServiceHelper()); Zephyr gives
+// its attributes its own, which Qt does not see.
+void QLowEnergyControllerPrivateZephyr::addToGenericAttributeList(
+        const QLowEnergyServiceData &serviceData, QLowEnergyHandle startHandle)
+{
+    const QSharedPointer<QLowEnergyServicePrivate> qtService = localServices.value(serviceData.uuid());
+    if (!qtService || qtService->startHandle != startHandle)
+        return;
+    if (!enable()) {
+        setError(QLowEnergyController::InvalidBluetoothAdapterError);
+        return;
+    }
+
+    auto *service = new LocalService;
+    // Service, included services, then per characteristic its declaration,
+    // value and descriptors.
+    qsizetype count = 1 + serviceData.includedServices().size();
+    for (const QLowEnergyCharacteristicData &c : serviceData.characteristics())
+        count += 2 + c.descriptors().size();
+    service->attrs.reserve(count);
+    auto attribute = [service](const struct bt_uuid *uuid, uint16_t perm, auto read, auto write,
+                               void *userData) {
+        struct bt_gatt_attr attr{};
+        attr.uuid = uuid;
+        attr.read = read;
+        attr.write = write;
+        attr.user_data = userData;
+        attr.perm = perm;
+        service->attrs.push_back(attr);
+        return &service->attrs.back();
+    };
+    auto uuid = [service](const QBluetoothUuid &u) {
+        service->uuids.push_back(toZephyr(u));
+        return &service->uuids.back().uuid;
+    };
+
+    attribute(serviceData.type() == QLowEnergyServiceData::ServiceTypePrimary
+                      ? &primaryUuid.uuid : &secondaryUuid.uuid,
+              BT_GATT_PERM_READ, bt_gatt_attr_read_service, nullptr,
+              uuid(serviceData.uuid()));
+    for (const QLowEnergyService *included : serviceData.includedServices()) {
+        // Zephyr's include declaration points to the included service's
+        // first attribute.
+        const QSharedPointer<QLowEnergyServicePrivate> qtIncluded =
+                localServices.value(included->serviceUuid());
+        const LocalService *other = nullptr;
+        for (const LocalService *s : std::as_const(gatt->zephyrServices)) {
+            if (qtIncluded && s->attrOfHandle.value(qtIncluded->startHandle))
+                other = s;
+        }
+        if (!other) {
+            qCWarning(QT_BT_ZEPHYR) << "Included service" << included->serviceUuid()
+                                    << "is not a local service of this controller";
+            continue;
+        }
+        attribute(&includeUuid.uuid, BT_GATT_PERM_READ, bt_gatt_attr_read_included, nullptr,
+                  const_cast<struct bt_gatt_attr *>(other->attrs.data()));
+    }
+
+    QLowEnergyHandle handle = startHandle + serviceData.includedServices().size();
+    service->attrOfHandle.insert(startHandle, service->attrs.data());
+    for (const QLowEnergyCharacteristicData &c : serviceData.characteristics()) {
+        ++handle; // the declaration
+        service->characteristics.push_back({uuid(c.uuid()), 0, uint8_t(c.properties())});
+        attribute(&characteristicUuid.uuid, BT_GATT_PERM_READ, bt_gatt_attr_read_chrc, nullptr,
+                  &service->characteristics.back());
+
+        ++handle; // the value
+        if (c.properties() & QLowEnergyCharacteristic::WriteSigned)
+            qCWarning(QT_BT_ZEPHYR) << "Signed writes are not supported:" << c.uuid();
+        service->values.push_back({gatt->peripheralId, handle, c.minimumValueLength(), c.maximumValueLength(),
+                                   c.value()});
+        service->attrOfHandle.insert(handle,
+                attribute(uuid(c.uuid()),
+                          readPermissions(c.properties(), c.readConstraints())
+                                  | writePermissions(c.properties(), c.writeConstraints()),
+                          readLocalAttr, writeLocalAttr, &service->values.back()));
+
+        for (const QLowEnergyDescriptorData &d : c.descriptors()) {
+            ++handle;
+            if (d.uuid() == QBluetoothUuid::DescriptorType::ClientCharacteristicConfiguration) {
+                // Zephyr keeps it per connection and uses it for
+                // bt_gatt_notify() and bt_gatt_indicate().
+                service->configurations.push_back(
+                        BT_GATT_CCC_MANAGED_USER_DATA_INIT(nullptr, configurationWritten, nullptr));
+                service->values.push_back({gatt->peripheralId, handle, 2, 2, d.value()});
+                k_mutex_lock(&localLock, K_FOREVER);
+                configurationOwners().insert(&service->configurations.back(),
+                                             &service->values.back());
+                k_mutex_unlock(&localLock);
+                service->attrOfHandle.insert(handle,
+                        attribute(&configurationUuid.uuid,
+                                  BT_GATT_PERM_READ
+                                          | (writePermissions(QLowEnergyCharacteristic::Write,
+                                                              d.writeConstraints())
+                                             & ~BT_GATT_PERM_PREPARE_WRITE),
+                                  bt_gatt_attr_read_ccc, bt_gatt_attr_write_ccc,
+                                  &service->configurations.back()));
+                continue;
+            }
+            // Other descriptors: their value, as the other platforms keep it.
+            const QLowEnergyCharacteristic::PropertyTypes properties =
+                    (d.isReadable() ? QLowEnergyCharacteristic::Read
+                                    : QLowEnergyCharacteristic::PropertyTypes())
+                    | (d.isWritable() ? QLowEnergyCharacteristic::Write
+                                      : QLowEnergyCharacteristic::PropertyTypes());
+            service->values.push_back({gatt->peripheralId, handle, 0, BT_ATT_MAX_ATTRIBUTE_LEN, d.value()});
+            service->attrOfHandle.insert(handle,
+                    attribute(uuid(d.uuid()),
+                              readPermissions(properties, d.readConstraints())
+                                      | writePermissions(properties, d.writeConstraints()),
+                              readLocalAttr, writeLocalAttr, &service->values.back()));
+        }
+    }
+
+    service->service.attrs = service->attrs.data();
+    service->service.attr_count = service->attrs.size();
+    const int err = bt_gatt_service_register(&service->service);
+    if (err) {
+        qCWarning(QT_BT_ZEPHYR) << "bt_gatt_service_register() failed:" << err;
+        setError(QLowEnergyController::UnknownError);
+    }
+    service->registered = err == 0;
+    gatt->zephyrServices.append(service);
+}
+
+void QLowEnergyControllerPrivateZephyr::removeLocalServices()
+{
+    for (LocalService *service : std::as_const(gatt->zephyrServices)) {
+        if (service->registered)
+            bt_gatt_service_unregister(&service->service);
+        k_mutex_lock(&localLock, K_FOREVER);
+        for (const auto &config : service->configurations)
+            configurationOwners().remove(&config);
+        k_mutex_unlock(&localLock);
+        delete service;
+    }
+    gatt->zephyrServices.clear();
+}
+
+namespace {
+
+// Advertising data in Zephyr's form: entries that point into bytes.
+struct ZephyrAdvertisingData
+{
+    QList<QByteArray> fields;
+    std::vector<struct bt_data> entries;
+
+    void add(uint8_t type, const QByteArray &bytes)
+    {
+        fields.append(bytes);
+        entries.push_back({type, uint8_t(bytes.size()),
+                           reinterpret_cast<const uint8_t *>(fields.last().constData())});
+    }
+};
+
+// As the other platforms build it (qleadvertiser_bluez.cpp); rawData, when
+// set, replaces the rest.
+bool toZephyrAdvertisingData(const QLowEnergyAdvertisingData &data, ZephyrAdvertisingData *out)
+{
+    if (!data.rawData().isEmpty()) {
+        const QByteArray raw = data.rawData();
+        for (qsizetype i = 0; i < raw.size();) {
+            const int length = uchar(raw.at(i));
+            if (length == 0 || i + 1 + length > raw.size())
+                return false;
+            out->add(uchar(raw.at(i + 1)), raw.mid(i + 2, length - 1));
+            i += 1 + length;
+        }
+        return true;
+    }
+    uint8_t flags = BT_LE_AD_NO_BREDR;
+    if (data.discoverability() == QLowEnergyAdvertisingData::DiscoverabilityLimited)
+        flags |= BT_LE_AD_LIMITED;
+    else if (data.discoverability() == QLowEnergyAdvertisingData::DiscoverabilityGeneral)
+        flags |= BT_LE_AD_GENERAL;
+    out->add(BT_DATA_FLAGS, QByteArray(1, char(flags)));
+    if (data.includePowerLevel())
+        qCWarning(QT_BT_ZEPHYR) << "The power level in advertising data is not supported";
+    if (!data.localName().isEmpty())
+        out->add(BT_DATA_NAME_COMPLETE, data.localName().toUtf8());
+    QByteArray uuids16, uuids32, uuids128;
+    for (const QBluetoothUuid &uuid : data.services()) {
+        bool ok = false;
+        if (const quint16 u16 = uuid.toUInt16(&ok); ok) {
+            QByteArray b(2, Qt::Uninitialized);
+            qToLittleEndian(u16, b.data());
+            uuids16 += b;
+        } else if (const quint32 u32 = uuid.toUInt32(&ok); ok) {
+            QByteArray b(4, Qt::Uninitialized);
+            qToLittleEndian(u32, b.data());
+            uuids32 += b;
+        } else {
+            const QUuid::Id128Bytes bytes = uuid.toBytes(QSysInfo::LittleEndian);
+            uuids128 += QByteArray(reinterpret_cast<const char *>(bytes.data), 16);
+        }
+    }
+    if (!uuids16.isEmpty())
+        out->add(BT_DATA_UUID16_ALL, uuids16);
+    if (!uuids32.isEmpty())
+        out->add(BT_DATA_UUID32_ALL, uuids32);
+    if (!uuids128.isEmpty())
+        out->add(BT_DATA_UUID128_ALL, uuids128);
+    if (data.manufacturerId() != QLowEnergyAdvertisingData::invalidManufacturerId()) {
+        QByteArray b(2, Qt::Uninitialized);
+        qToLittleEndian(data.manufacturerId(), b.data());
+        out->add(BT_DATA_MANUFACTURER_DATA, b + data.manufacturerData());
+    }
+    return true;
+}
+
+} // namespace
+
+bool QLowEnergyControllerPrivateZephyr::isAdvertising() const
+{
+    return gatt->advertising;
+}
+
+void QLowEnergyControllerPrivateZephyr::startAdvertising(
+        const QLowEnergyAdvertisingParameters &params,
+        const QLowEnergyAdvertisingData &advertisingData,
+        const QLowEnergyAdvertisingData &scanResponseData)
+{
+    if (!enable()) {
+        setError(QLowEnergyController::InvalidBluetoothAdapterError);
+        return;
+    }
+    if (params.filterPolicy() != QLowEnergyAdvertisingParameters::IgnoreWhiteList) {
+        qCWarning(QT_BT_ZEPHYR) << "Advertising filter policies are not supported";
+        setError(QLowEnergyController::AdvertisingError);
+        return;
+    }
+    ZephyrAdvertisingData ad, sd;
+    if (!toZephyrAdvertisingData(advertisingData, &ad)
+            || !toZephyrAdvertisingData(scanResponseData, &sd)) {
+        qCWarning(QT_BT_ZEPHYR) << "Invalid raw advertising data";
+        setError(QLowEnergyController::AdvertisingError);
+        return;
+    }
+    uint32_t options = BT_LE_ADV_OPT_NONE;
+    switch (params.mode()) {
+    case QLowEnergyAdvertisingParameters::AdvInd:
+        // Stops when a central connects (peripheralConnected()).
+        options = BT_LE_ADV_OPT_CONN;
+        break;
+    case QLowEnergyAdvertisingParameters::AdvScanInd:
+        options = BT_LE_ADV_OPT_SCANNABLE;
+        break;
+    case QLowEnergyAdvertisingParameters::AdvNonConnInd:
+        break;
+    }
+    // Qt's intervals are in ms, Zephyr's in 0.625 ms.
+    const struct bt_le_adv_param param = BT_LE_ADV_PARAM_INIT(
+            options, uint32_t(params.minimumInterval()) * 8 / 5,
+            uint32_t(params.maximumInterval()) * 8 / 5, nullptr);
+    const int err = bt_le_adv_start(&param, ad.entries.data(), ad.entries.size(),
+                                    sd.entries.empty() ? nullptr : sd.entries.data(),
+                                    sd.entries.size());
+    if (err) {
+        qCWarning(QT_BT_ZEPHYR) << "bt_le_adv_start() failed:" << err;
+        setError(QLowEnergyController::AdvertisingError);
+        return;
+    }
+    gatt->advertising = true;
+    setState(QLowEnergyController::AdvertisingState);
 }
 
 void QLowEnergyControllerPrivateZephyr::stopAdvertising()
 {
+    if (const int err = bt_le_adv_stop())
+        qCWarning(QT_BT_ZEPHYR) << "bt_le_adv_stop() failed:" << err;
+    gatt->advertising = false;
+    setState(QLowEnergyController::UnconnectedState);
 }
 
-void QLowEnergyControllerPrivateZephyr::addToGenericAttributeList(const QLowEnergyServiceData &,
-                                                                  QLowEnergyHandle)
+void QLowEnergyControllerPrivateZephyr::peripheralConnected(struct bt_conn *conn)
 {
+    Q_Q(QLowEnergyController);
+    // Zephyr stopped advertising (BT_LE_ADV_OPT_CONN).
+    gatt->advertising = false;
+    gatt->conn = bt_conn_ref(conn);
+    remoteDevice = fromZephyr(*bt_conn_get_dst(conn));
+    setState(QLowEnergyController::ConnectedState);
+    emit q->connected();
+}
+
+void QLowEnergyControllerPrivateZephyr::remoteWritten(QLowEnergyHandle handle,
+                                                      const QByteArray &value)
+{
+    for (const auto &service : std::as_const(localServices)) {
+        for (auto it = service->characteristicList.begin(); it != service->characteristicList.end();
+             ++it) {
+            if (it->valueHandle == handle) {
+                it->value = value;
+                emit service->characteristicChanged(characteristicForHandle(it.key()), value);
+                return;
+            }
+            if (it->descriptorList.contains(handle)) {
+                it->descriptorList[handle].value = value;
+                emit service->descriptorWritten(descriptorForHandle(handle), value);
+                return;
+            }
+        }
+    }
+}
+
+void QLowEnergyControllerPrivateZephyr::writeLocalCharacteristic(
+        const QSharedPointer<QLowEnergyServicePrivate> &service, QLowEnergyHandle charHandle,
+        const QByteArray &value)
+{
+    QLowEnergyServicePrivate::CharData &data = service->characteristicList[charHandle];
+    // As on the other platforms, a value of a wrong length is ignored.
+    for (LocalService *local : std::as_const(gatt->zephyrServices)) {
+        if (const struct bt_gatt_attr *attr = local->attrOfHandle.value(data.valueHandle)) {
+            const auto *l = static_cast<const LocalAttr *>(attr->user_data);
+            if (value.size() < l->minLength || value.size() > l->maxLength) {
+                qCWarning(QT_BT_ZEPHYR) << "Ignoring a value of invalid length" << value.size()
+                                        << "for characteristic" << data.uuid;
+                return;
+            }
+        }
+    }
+    data.value = value;
+    writeLocal(data.valueHandle, value,
+               data.properties & (QLowEnergyCharacteristic::Notify
+                                  | QLowEnergyCharacteristic::Indicate));
+}
+
+// A write of the application to its own service: the new value, which a
+// subscribed central gets as a notification or an indication.
+void QLowEnergyControllerPrivateZephyr::writeLocal(QLowEnergyHandle handle,
+                                                   const QByteArray &value, bool notify)
+{
+    const struct bt_gatt_attr *attr = nullptr;
+    for (const LocalService *service : std::as_const(gatt->zephyrServices)) {
+        if ((attr = service->attrOfHandle.value(handle)))
+            break;
+    }
+    // Zephyr keeps a client characteristic configuration, per connection.
+    if (!attr || !bt_uuid_cmp(attr->uuid, &configurationUuid.uuid))
+        return;
+    auto *local = static_cast<LocalAttr *>(attr->user_data);
+    k_mutex_lock(&localLock, K_FOREVER);
+    local->value = value;
+    k_mutex_unlock(&localLock);
+    if (!notify || !gatt->conn)
+        return;
+    if (bt_gatt_is_subscribed(gatt->conn, attr, BT_GATT_CCC_NOTIFY)) {
+        if (const int err = bt_gatt_notify(gatt->conn, attr, value.constData(), value.size()))
+            qCWarning(QT_BT_ZEPHYR) << "bt_gatt_notify() failed:" << err;
+    } else if (bt_gatt_is_subscribed(gatt->conn, attr, BT_GATT_CCC_INDICATE)) {
+        auto *params = new bt_gatt_indicate_params{};
+        params->attr = attr;
+        params->data = value.constData();
+        params->len = value.size();
+        params->destroy = indicationDestroyed;
+        if (const int err = bt_gatt_indicate(gatt->conn, params)) {
+            qCWarning(QT_BT_ZEPHYR) << "bt_gatt_indicate() failed:" << err;
+            delete params;
+        }
+    }
 }
 
 int QLowEnergyControllerPrivateZephyr::mtu() const
