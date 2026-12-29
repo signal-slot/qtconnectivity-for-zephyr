@@ -324,6 +324,21 @@ elseif(OHOS)
         BUTTONS "^(enable|disable)$"
         POSITION rightmost
     )
+elseif(ZEPHYR)
+    # Bluetooth Low Energy on Zephyr's Bluetooth host. The backend
+    # (zephyr/qzephyrbluetooth.cpp and the *_zephyr.cpp files) includes
+    # Zephyr's headers, whose structures depend on the application's Kconfig,
+    # so Qt's build does not compile it: the Zephyr build of the application
+    # does (qt-zephyr-port, CONFIG_QT_BLUETOOTH). Classic Bluetooth (sockets,
+    # server, service discovery) is the dummy backend.
+    qt_internal_extend_target(Bluetooth
+        SOURCES
+            dummy/dummy_helper.cpp dummy/dummy_helper_p.h
+            qbluetoothserver_p.cpp
+            qbluetoothservicediscoveryagent_p.cpp
+            qbluetoothserviceinfo_p.cpp
+            qbluetoothsocket_dummy.cpp qbluetoothsocket_dummy_p.h
+    )
 else()
     qt_internal_extend_target(Bluetooth
         SOURCES
