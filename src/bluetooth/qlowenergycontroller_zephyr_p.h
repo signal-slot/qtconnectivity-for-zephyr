@@ -32,10 +32,11 @@ struct Gatt;
 struct Sub;
 }
 
-// The central role on Zephyr's Bluetooth host and its GATT client. Requests
-// go to Zephyr one at a time, in the order they were made; Zephyr's answers
-// come back in Qt's thread (QtZephyrBluetooth::postToQt()). The peripheral
-// role is not supported yet.
+// Both roles on Zephyr's Bluetooth host. Central: its GATT client; requests
+// go to Zephyr one at a time, in the order they were made. Peripheral:
+// advertising, and the local services in Zephyr's GATT server (a dynamic
+// database). Zephyr's callbacks come back in Qt's thread
+// (QtZephyrBluetooth::postToQt()).
 //
 // This header does not include Zephyr's: qlowenergycontroller.cpp, compiled
 // in Qt's build, includes it. The implementation is compiled in the Zephyr
@@ -91,6 +92,10 @@ public:
     void notified(uint16_t valueHandle, const QByteArray &value);
     void mtuExchanged();
     void connectionParametersUpdated(uint16_t interval, uint16_t latency, uint16_t timeout);
+    // Peripheral role.
+    bool isAdvertising() const;
+    void peripheralConnected(struct bt_conn *conn);
+    void remoteWritten(QLowEnergyHandle handle, const QByteArray &value);
 
 private:
     // A request to Zephyr. It returns true when an answer will come (which
@@ -108,6 +113,10 @@ private:
                              QLowEnergyService::DiscoveryMode mode);
     void readValues(const QSharedPointer<QLowEnergyServicePrivate> &service);
     void endConnection();
+    void removeLocalServices();
+    void writeLocalCharacteristic(const QSharedPointer<QLowEnergyServicePrivate> &service,
+                                  QLowEnergyHandle charHandle, const QByteArray &value);
+    void writeLocal(QLowEnergyHandle handle, const QByteArray &value, bool notify);
 
     QtZephyrBluetooth::Gatt *gatt;
     QList<Request> requests;

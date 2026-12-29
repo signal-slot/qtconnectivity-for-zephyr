@@ -51,6 +51,15 @@ QBluetoothAddress fromZephyr(const bt_addr_le_t &address);
 bt_addr_le_t toZephyr(const QBluetoothAddress &address, uint8_t type);
 QBluetoothUuid fromZephyr(const struct bt_uuid *uuid);
 
+// A UUID in Zephyr's form, in its shortest size.
+union ZephyrUuid {
+    struct bt_uuid uuid;
+    struct bt_uuid_16 u16;
+    struct bt_uuid_32 u32;
+    struct bt_uuid_128 u128;
+};
+ZephyrUuid toZephyr(const QBluetoothUuid &uuid);
+
 // The address type (BT_ADDR_LE_PUBLIC, BT_ADDR_LE_RANDOM, ...) a device used
 // in the last scan that saw it. A connection to a device needs its type, and
 // QBluetoothDeviceInfo does not carry it. Qt's thread only.
